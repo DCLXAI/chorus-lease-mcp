@@ -5,7 +5,7 @@ import { createInterface } from "node:readline";
 
 const SERVER_INFO = {
   name: "chorus-lease-mcp",
-  version: "0.1.0",
+  version: "0.2.0",
 };
 
 const SUPPORTED_PROTOCOL_VERSION = "2025-03-26";
@@ -31,7 +31,9 @@ export const MCP_TOOLS = [
                 properties: {
                   id: { type: "string", minLength: 1 },
                   capacity: { type: "integer", minimum: 1, default: 1 },
+                  cost: { type: "number", default: 0 },
                   tags: { type: "array", items: { type: "string" } },
+                  paths: { type: "array", items: { type: "string", minLength: 1 } },
                 },
               },
             ],
@@ -58,6 +60,7 @@ export const MCP_TOOLS = [
             properties: {
               name: { type: "string", minLength: 1 },
               resources: { type: "array", minItems: 1, items: { type: "string", minLength: 1 } },
+              costs: { type: "object", additionalProperties: { type: "number" } },
             },
           },
         },
@@ -84,6 +87,7 @@ export const MCP_TOOLS = [
             properties: {
               name: { type: "string", minLength: 1 },
               resources: { type: "array", minItems: 1, items: { type: "string", minLength: 1 } },
+              costs: { type: "object", additionalProperties: { type: "number" } },
             },
           },
         },
@@ -108,6 +112,7 @@ export const MCP_TOOLS = [
             properties: {
               name: { type: "string", minLength: 1 },
               resources: { type: "array", minItems: 1, items: { type: "string", minLength: 1 } },
+              costs: { type: "object", additionalProperties: { type: "number" } },
             },
           },
         },
@@ -184,11 +189,40 @@ export const MCP_TOOLS = [
   {
     name: "chorus_settle",
     description:
-      "Compute exact zero-cancellation concrete resource assignments. Use preview=true for tentative partial matching; preview=false binds all active leases once every agent is committed.",
+      "Compute exact zero-cancellation concrete resource assignments. Supports Min-Cost Max-Flow optimization (optimizeCost=true) using resource/option costs. Use preview=true for tentative matching; preview=false binds all active leases once every agent is committed.",
     inputSchema: {
       type: "object",
       properties: {
         preview: { type: "boolean", default: false },
+        optimizeCost: { type: "boolean", default: true },
+      },
+    },
+  },
+  {
+    name: "chorus_delegate_lease",
+    description:
+      "Strictly attenuate and transfer an active ISSUED/CHOSEN lease to a child agent with a subset of parent options (C_child ⊆ C_parent) and TTL <= parent remaining TTL. O(1) provably safe capability attenuation with cryptographic provenance.",
+    inputSchema: {
+      type: "object",
+      required: ["childAgentId", "optionNames"],
+      properties: {
+        parentLeaseId: { type: "string", minLength: 1 },
+        parentAgentId: { type: "string", minLength: 1 },
+        parentLeaseToken: { type: "string" },
+        childAgentId: { type: "string", minLength: 1 },
+        optionNames: { type: "array", minItems: 1, items: { type: "string", minLength: 1 } },
+        ttlMs: { type: "integer", minimum: 1000 },
+      },
+    },
+  },
+  {
+    name: "chorus_sensitivity_map",
+    description:
+      "SPOF Radar: computes exact maxTolerableLoss, slackAfterLoss, and critical single-point-of-failure resources across the entire resource pool in a single call (using O(n * 2^b) Forward-Backward Frontier DP for low-bandwidth topologies).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        delta: { type: "integer", minimum: 1, default: 1 },
       },
     },
   },
@@ -232,7 +266,13 @@ export const MCP_RESOURCES = [
   {
     uri: "chorus://audit",
     name: "CHORUS Audit Log",
-    description: "Recent lease issuance, commit, online-binding, expiry, and revocation events.",
+    description: "Recent lease issuance, commit, online-binding, delegation, expiry, and revocation events.",
+    mimeType: "application/json",
+  },
+  {
+    uri: "chorus://sensitivity",
+    name: "CHORUS SPOF Sensitivity Map",
+    description: "Per-resource failure threshold (maxTolerableLoss) and critical SPOF list.",
     mimeType: "application/json",
   },
 ];
@@ -288,7 +328,21 @@ export class ChorusMcpServer {
           ttlMs: args.ttlMs,
         });
       case "chorus_settle":
-        return b.settle({ preview: Boolean(args.preview) });
+        return b.settle({
+          preview: Boolean(args.preview),
+          optimizeCost: args.optimizeCost !== false,
+        });
+      case "chorus_delegate_lease":
+        return b.delegateLease({
+          parentLeaseId: args.parentLeaseId,
+          parentAgentId: args.parentAgentId,
+          parentLeaseToken: args.parentLeaseToken,
+          childAgentId: args.childAgentId,
+          optionNames: args.optionNames,
+          ttlMs: args.ttlMs,
+        });
+      case "chorus_sensitivity_map":
+        return b.sensitivityMap({ delta: args.delta ?? 1 });
       case "chorus_simulate_loss":
         return b.simulateResourceLoss(args.resourceId, args.delta ?? 1);
       case "chorus_analyze_safety":
@@ -363,6 +417,7 @@ export class ChorusMcpServer {
           if (uri === "chorus://state") payload = this.#broker.getStateSnapshot();
           else if (uri === "chorus://analysis") payload = this.#broker.analyzeSafety();
           else if (uri === "chorus://audit") payload = this.#broker.getAuditLog(100);
+          else if (uri === "chorus://sensitivity") payload = this.#broker.sensitivityMap({ delta: 1 });
           else throw Object.assign(new Error(`Unknown resource URI: ${uri}`), { rpcCode: -32002 });
 
           result = {

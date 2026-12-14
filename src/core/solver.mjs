@@ -1527,3 +1527,531 @@ export function minimizeCore(resources, grants) {
     witness: finalCheck.witness,
   };
 }
+
+// ============================================================================
+// Exact Min-Cost Max-Flow Settlement (Johnson Potentials + Binary-Heap Dijkstra)
+// Guarantees 0 cancellations (maximum cardinality = n) while minimizing total
+// assignment cost (supports negative costs / preference scores cleanly).
+// ============================================================================
+export const MAX_COST_MAGNITUDE = 1e9;
+
+export function solveMinCostMatching(resources, committedChoices) {
+  const resMap = new Map();
+  const caps = new Array(resources.length);
+  const resBaseCost = new Float64Array(resources.length);
+
+  for (let i = 0; i < resources.length; i++) {
+    const r = resources[i];
+    resMap.set(r.id, i);
+    caps[i] = r.capacity;
+    const c = r.cost === undefined ? 0 : r.cost;
+    if (typeof c !== "number" || !Number.isFinite(c) || Math.abs(c) > MAX_COST_MAGNITUDE) {
+      throw new RangeError(`Invalid cost for resource "${r.id}": must be finite with |cost| <= ${MAX_COST_MAGNITUDE}`);
+    }
+    resBaseCost[i] = c;
+  }
+
+  const n = committedChoices.length;
+  if (n === 0) return { matched: true, totalCost: 0, assignments: new Map() };
+
+  const m = resources.length;
+  const S = 0;
+  const rightBase = 1 + n;
+  const T = rightBase + m;
+  const N = T + 1;
+
+  // Count edges
+  const parsedAdj = new Array(n);
+  let edgeCount = n + m;
+  for (let i = 0; i < n; i++) {
+    const ch = committedChoices[i];
+    const costOverrides = ch.costs && typeof ch.costs === "object" ? ch.costs : null;
+    const seen = new Set();
+    const list = [];
+    for (const rid of ch.resources) {
+      const idx = resMap.get(rid);
+      if (idx !== undefined && caps[idx] > 0 && !seen.has(idx)) {
+        seen.add(idx);
+        let c = resBaseCost[idx];
+        if (costOverrides && Object.prototype.hasOwnProperty.call(costOverrides, rid)) {
+          c = costOverrides[rid];
+          if (typeof c !== "number" || !Number.isFinite(c) || Math.abs(c) > MAX_COST_MAGNITUDE) {
+            throw new RangeError(
+              `Invalid edge cost for user "${ch.userId}" -> "${rid}": must be finite with |cost| <= ${MAX_COST_MAGNITUDE}`
+            );
+          }
+        }
+        list.push({ r: idx, cost: c });
+      }
+    }
+    parsedAdj[i] = list;
+    edgeCount += list.length;
+  }
+
+  const maxE = edgeCount * 2 + 4;
+  const head = new Int32Array(N).fill(-1);
+  const to = new Int32Array(maxE);
+  const next = new Int32Array(maxE);
+  const cap = new Float64Array(maxE);
+  const cost = new Float64Array(maxE);
+  let ep = 0;
+
+  function addEdge(u, v, cp, cs) {
+    to[ep] = v;
+    cap[ep] = cp;
+    cost[ep] = cs;
+    next[ep] = head[u];
+    head[u] = ep++;
+
+    to[ep] = u;
+    cap[ep] = 0;
+    cost[ep] = -cs;
+    next[ep] = head[v];
+    head[v] = ep++;
+  }
+
+  // Exact O(V + E) initial Johnson potentials on 3-layer DAG (S -> U -> R -> T)
+  const pot = new Float64Array(N);
+  pot.fill(Infinity);
+  pot[S] = 0;
+  for (let i = 0; i < n; i++) {
+    addEdge(S, 1 + i, 1, 0);
+    pot[1 + i] = 0;
+    for (const edge of parsedAdj[i]) {
+      addEdge(1 + i, rightBase + edge.r, 1, edge.cost);
+      if (edge.cost < pot[rightBase + edge.r]) pot[rightBase + edge.r] = edge.cost;
+    }
+  }
+  for (let r = 0; r < m; r++) {
+    if (pot[rightBase + r] === Infinity) pot[rightBase + r] = 0;
+  }
+  let minSinkPot = Infinity;
+  for (let r = 0; r < m; r++) {
+    if (caps[r] > 0) {
+      addEdge(rightBase + r, T, caps[r], 0);
+      if (pot[rightBase + r] < minSinkPot) minSinkPot = pot[rightBase + r];
+    }
+  }
+  pot[T] = minSinkPot === Infinity ? 0 : minSinkPot;
+
+  const dist = new Float64Array(N);
+  const prevNode = new Int32Array(N);
+  const prevEdge = new Int32Array(N);
+
+  // Compact binary min-heap for Dijkstra
+  const heapNode = [];
+  const heapDist = [];
+  function heapPush(u, d) {
+    let idx = heapNode.length;
+    heapNode.push(u);
+    heapDist.push(d);
+    while (idx > 0) {
+      const p = (idx - 1) >> 1;
+      if (heapDist[p] <= d) break;
+      heapNode[idx] = heapNode[p];
+      heapDist[idx] = heapDist[p];
+      idx = p;
+    }
+    heapNode[idx] = u;
+    heapDist[idx] = d;
+  }
+  function heapPop() {
+    const u = heapNode[0];
+    const d = heapDist[0];
+    const lastU = heapNode.pop();
+    const lastD = heapDist.pop();
+    if (heapNode.length > 0) {
+      let idx = 0;
+      const len = heapNode.length;
+      while (true) {
+        const l = (idx << 1) + 1;
+        const r = l + 1;
+        let smallest = idx;
+        if (l < len && heapDist[l] < lastD) smallest = l;
+        if (r < len && heapDist[r] < (smallest === idx ? lastD : heapDist[smallest])) smallest = r;
+        if (smallest === idx) break;
+        heapNode[idx] = heapNode[smallest];
+        heapDist[idx] = heapDist[smallest];
+        idx = smallest;
+      }
+      heapNode[idx] = lastU;
+      heapDist[idx] = lastD;
+    }
+    return { u, d };
+  }
+
+  let flow = 0;
+  let totalCost = 0;
+
+  while (flow < n) {
+    dist.fill(Infinity);
+    prevNode.fill(-1);
+    prevEdge.fill(-1);
+    heapNode.length = 0;
+    heapDist.length = 0;
+
+    dist[S] = 0;
+    heapPush(S, 0);
+
+    while (heapNode.length > 0) {
+      const { u, d } = heapPop();
+      if (d > dist[u]) continue;
+      for (let e = head[u]; e !== -1; e = next[e]) {
+        if (cap[e] <= 0) continue;
+        const v = to[e];
+        let rc = cost[e] + pot[u] - pot[v];
+        // Clamp tiny IEEE-754 negative rounding epsilon on non-integer costs
+        if (rc < 0 && rc > -1e-11) rc = 0;
+        const nd = d + rc;
+        if (nd < dist[v]) {
+          dist[v] = nd;
+          prevNode[v] = u;
+          prevEdge[v] = e;
+          heapPush(v, nd);
+        }
+      }
+    }
+
+    if (dist[T] === Infinity) break;
+
+    for (let v = 0; v < N; v++) {
+      if (dist[v] < Infinity) pot[v] += dist[v];
+    }
+
+    // Augment 1 unit along shortest path
+    let cur = T;
+    while (cur !== S) {
+      const e = prevEdge[cur];
+      cap[e] -= 1;
+      cap[e ^ 1] += 1;
+      totalCost += cost[e];
+      cur = prevNode[cur];
+    }
+    flow += 1;
+  }
+
+  if (flow < n) {
+    return { matched: false, totalCost: null, assignments: null };
+  }
+
+  const assignments = new Map();
+  for (let i = 0; i < n; i++) {
+    const uNode = 1 + i;
+    for (let e = head[uNode]; e !== -1; e = next[e]) {
+      const v = to[e];
+      if (v >= rightBase && v < rightBase + m && cap[e ^ 1] > 0) {
+        assignments.set(committedChoices[i].userId, resources[v - rightBase].id);
+        break;
+      }
+    }
+  }
+
+  return { matched: true, totalCost: totalCost === 0 ? 0 : totalCost, assignments };
+}
+
+// ============================================================================
+// Exact Forward-Backward Frontier DP Sensitivity Map (SPOF Radar)
+// Computes D_r^+ = max_{W ∋ r} (|S(W)| - cap(W)) for EVERY resource r:
+//   - For low-bandwidth components (b <= 14): 2 linear DP passes O(n * 2^b)!
+//   - For high-width components: exact forced-IN decomposition fallback!
+// Exact loss theorem: after resource r loses delta capacity,
+//   D_new(r, delta) = max(D_global*, D_r_global^+ + delta).
+// ============================================================================
+function tryForwardBackwardDP(numRes, resCaps, users, maxWidth = 14) {
+  if (numRes === 0) return null;
+  if (numRes === 1) {
+    let wSum = 0;
+    for (const u of users) if (u.opts.some((om) => om === 1n)) wSum += u.weight;
+    const d0 = wSum - resCaps[0];
+    return { perResPlus: [d0], compMaxDeficit: d0, bandwidth: 0 };
+  }
+
+  const natOrder = Array.from({ length: numRes }, (_, i) => i);
+  let best = measureBandwidth(natOrder, users);
+  let bestOrder = natOrder;
+  if (best.b > 4) {
+    const rcmOrder = computeRcmOrder(numRes, users);
+    if (rcmOrder) {
+      const rcmRes = measureBandwidth(rcmOrder, users);
+      if (rcmRes.b < best.b) {
+        best = rcmRes;
+        bestOrder = rcmOrder;
+      }
+    }
+  }
+
+  const b = best.b;
+  if (b > maxWidth) return null;
+
+  const pos = best.pos;
+  const ends = Array.from({ length: numRes }, () => []);
+  for (let i = 0; i < users.length; i++) {
+    const u = users[i];
+    let last = -1;
+    const optLists = new Array(u.opts.length);
+    for (let j = 0; j < u.opts.length; j++) {
+      const idxs = maskToIndices(u.opts[j]);
+      const mapped = new Int32Array(idxs.length);
+      for (let t = 0; t < idxs.length; t++) {
+        const p = pos[idxs[t]];
+        mapped[t] = p;
+        if (p > last) last = p;
+      }
+      optLists[j] = mapped;
+    }
+    const optMasks = new Int32Array(optLists.length);
+    for (let j = 0; j < optLists.length; j++) {
+      const mapped = optLists[j];
+      let mask = 0;
+      for (let t = 0; t < mapped.length; t++) mask |= 1 << (last - mapped[t]);
+      optMasks[j] = mask;
+    }
+    ends[last].push({ weight: u.weight, optMasks });
+  }
+
+  const k = 1 << b;
+  const maskCut = k - 1;
+  const twoK = k << 1;
+
+  // Precompute stepGain[j][a] for j=0..numRes-1, a=0..2k-1
+  const stepGain = new Array(numRes);
+  for (let j = 0; j < numRes; j++) {
+    const arr = new Float64Array(twoK);
+    const capJ = resCaps[bestOrder[j]];
+    const endUsers = ends[j];
+    const endLen = endUsers.length;
+    for (let a = 0; a < twoK; a++) {
+      let g = a & 1 ? -capJ : 0;
+      for (let ui = 0; ui < endLen; ui++) {
+        const eu = endUsers[ui];
+        const oms = eu.optMasks;
+        for (let oi = 0; oi < oms.length; oi++) {
+          const om = oms[oi];
+          if ((a & om) === om) {
+            g += eu.weight;
+            break;
+          }
+        }
+      }
+      arr[a] = g;
+    }
+    stepGain[j] = arr;
+  }
+
+  // Forward pass (allowing empty prefix -> initArr[0] = 0)
+  const initArr = new Float64Array(k).fill(-Infinity);
+  initArr[0] = 0;
+  const fwd = new Array(numRes);
+  let prevArr = initArr;
+  for (let j = 0; j < numRes; j++) {
+    const cur = new Float64Array(k).fill(-Infinity);
+    const sg = stepGain[j];
+    for (let a = 0; a < twoK; a++) {
+      const pv = prevArr[a >> 1];
+      if (pv === -Infinity) continue;
+      const val = pv + sg[a];
+      const m = a & maskCut;
+      if (val > cur[m]) cur[m] = val;
+    }
+    fwd[j] = cur;
+    prevArr = cur;
+  }
+
+  // Backward pass (bwd[j][m] = max gain strictly after j given frontier m ending at j)
+  const bwd = new Array(numRes);
+  bwd[numRes - 1] = new Float64Array(k); // all 0
+  for (let j = numRes - 2; j >= 0; j--) {
+    const cur = new Float64Array(k);
+    const nextBwd = bwd[j + 1];
+    const nextSg = stepGain[j + 1];
+    for (let m = 0; m < k; m++) {
+      const a0 = m << 1;
+      const a1 = a0 | 1;
+      const v0 = nextSg[a0] + nextBwd[a0 & maskCut];
+      const v1 = nextSg[a1] + nextBwd[a1 & maskCut];
+      cur[m] = v0 > v1 ? v0 : v1;
+    }
+    bwd[j] = cur;
+  }
+
+  // Exact transition combine over all odd a (x_j === 1): works uniformly for ALL b >= 0 (including b === 0!)
+  const perResPlus = new Array(numRes);
+  let compMaxDeficit = -Infinity;
+  for (let j = 0; j < numRes; j++) {
+    const prev = j === 0 ? initArr : fwd[j - 1];
+    const sg = stepGain[j];
+    const bj = bwd[j];
+    let bestJ = -Infinity;
+    for (let a = 1; a < twoK; a += 2) {
+      const pv = prev[a >> 1];
+      if (pv === -Infinity) continue;
+      const v = pv + sg[a] + bj[a & maskCut];
+      if (v > bestJ) bestJ = v;
+    }
+    perResPlus[bestOrder[j]] = bestJ;
+    if (bestJ > compMaxDeficit) compMaxDeficit = bestJ;
+  }
+
+  return { perResPlus, compMaxDeficit, bandwidth: b };
+}
+
+function solveComponentForcedPlus(comp, forcedIdx) {
+  const { numRes, resCaps, resOrigMasks, users } = comp;
+  const bit = 1n << BigInt(forcedIdx);
+  const notBit = ~bit;
+  let captured = 0;
+  const remUsers = [];
+
+  for (let i = 0; i < users.length; i++) {
+    const u = users[i];
+    let hit = false;
+    const shrunk = [];
+    for (let j = 0; j < u.opts.length; j++) {
+      const rem = u.opts[j] & notBit;
+      if (rem === 0n) { hit = true; break; }
+      shrunk.push(rem);
+    }
+    if (hit) captured += u.weight;
+    else remUsers.push({ weight: u.weight, opts: antichainPrune(shrunk) });
+  }
+
+  const base = captured - resCaps[forcedIdx];
+  if (remUsers.length === 0 || numRes <= 1) return base;
+
+  const keep = [];
+  for (let r = 0; r < numRes; r++) if (r !== forcedIdx) keep.push(r);
+  const compacted = compactResources(numRes, resCaps, resOrigMasks, remUsers, keep);
+  const { comps } = splitComponents(compacted.numRes, compacted.resCaps, compacted.resOrigMasks, compacted.users);
+
+  let extraPos = 0;
+  for (const sc of comps) {
+    const r = solveComponentMaxDeficit(sc);
+    if (r.maxDeficit > 0) extraPos += r.maxDeficit;
+  }
+  return base + extraPos;
+}
+
+export function computeSensitivityMap(resources, grants, { delta = 1 } = {}) {
+  if (!Number.isSafeInteger(delta) || delta < 1) {
+    throw new RangeError("delta must be a positive safe integer");
+  }
+  const norm = validateAndNormalize(resources, grants);
+  const { origRes, origUsers, zeroResIds, posCaps, posToOrigId, posCount } = norm;
+
+  if (origRes.length === 0) {
+    return {
+      safe: true,
+      slack: null,
+      maxDeficit: null,
+      criticalSpofs: [],
+      resources: [],
+    };
+  }
+
+  let zeroTrapped = 0;
+  const remainingUsers = [];
+  for (let i = 0; i < origUsers.length; i++) {
+    let trapped = false;
+    for (let j = 0; j < origUsers[i].options.length; j++) {
+      if (origUsers[i].options[j].posMask === 0n) { trapped = true; break; }
+    }
+    if (trapped) zeroTrapped++;
+    else remainingUsers.push({ weight: 1, opts: antichainPrune(origUsers[i].options.map((o) => o.posMask)) });
+  }
+
+  const hasZeroRes = zeroResIds.length > 0;
+  const resOrigMasks = new Array(posCount);
+  for (let r = 0; r < posCount; r++) resOrigMasks[r] = 1n << BigInt(r);
+
+  const { comps, unusedRes } = splitComponents(posCount, posCaps, resOrigMasks, remainingUsers);
+
+  const compResults = comps.map((c) => {
+    const cleanUsers = mergeIdenticalUsers(c.users.map((u) => ({ weight: u.weight, opts: antichainPrune(u.opts) })));
+    const fb = tryForwardBackwardDP(c.numRes, c.resCaps, cleanUsers, 14);
+    if (fb !== null) {
+      return { comp: c, maxDeficit: fb.compMaxDeficit, perResPlus: fb.perResPlus };
+    }
+    const md = solveComponentMaxDeficit(c);
+    const perResPlus = new Array(c.numRes);
+    for (let r = 0; r < c.numRes; r++) {
+      perResPlus[r] = solveComponentForcedPlus(c, r);
+    }
+    return { comp: c, maxDeficit: md.maxDeficit, perResPlus };
+  });
+
+  let posSum = 0;
+  let bestNonPos = -Infinity;
+  for (const cr of compResults) {
+    if (cr.maxDeficit > 0) posSum += cr.maxDeficit;
+    else if (cr.maxDeficit > bestNonPos) bestNonPos = cr.maxDeficit;
+  }
+  for (const rIdx of unusedRes) {
+    if (-posCaps[rIdx] > bestNonPos) bestNonPos = -posCaps[rIdx];
+  }
+
+  const globalMaxDeficit = hasZeroRes
+    ? zeroTrapped + posSum
+    : (posSum > 0 ? posSum : bestNonPos);
+  const globalSafe = globalMaxDeficit <= 0;
+  const globalSlack = globalMaxDeficit === 0 ? 0 : -globalMaxDeficit;
+
+  // Map every positive resource index -> D_r_global^+
+  const posGlobalPlus = new Float64Array(posCount);
+  for (const cr of compResults) {
+    const otherPos = posSum - Math.max(0, cr.maxDeficit) + (hasZeroRes ? zeroTrapped : 0);
+    for (let localR = 0; localR < cr.comp.numRes; localR++) {
+      const origBit = cr.comp.resOrigMasks[localR];
+      const origPosIdx = maskToIndices(origBit)[0];
+      posGlobalPlus[origPosIdx] = cr.perResPlus[localR] + otherPos;
+    }
+  }
+  for (const rIdx of unusedRes) {
+    posGlobalPlus[rIdx] = -posCaps[rIdx] + posSum + (hasZeroRes ? zeroTrapped : 0);
+  }
+
+  const items = [];
+  const criticalSpofs = [];
+
+  for (const r of origRes) {
+    if (r.capacity === 0) {
+      items.push({
+        id: r.id,
+        capacity: 0,
+        maxDeficitWhenIncluded: globalMaxDeficit,
+        maxTolerableLoss: 0,
+        safeAfterLoss: globalSafe,
+        slackAfterLoss: globalSlack,
+        isSpof: false,
+      });
+      continue;
+    }
+
+    const dPlus = posGlobalPlus[r.posIdx];
+    const maxTolerableLoss = globalSafe ? Math.min(r.capacity, Math.max(0, -dPlus)) : 0;
+    const effDelta = Math.min(delta, r.capacity);
+    const newMaxDeficit = Math.max(globalMaxDeficit, dPlus + effDelta);
+    const safeAfterLoss = newMaxDeficit <= 0;
+    const slackAfterLoss = newMaxDeficit === 0 ? 0 : -newMaxDeficit;
+    const isSpof = globalSafe && maxTolerableLoss === 0;
+    if (isSpof) criticalSpofs.push(r.id);
+
+    items.push({
+      id: r.id,
+      capacity: r.capacity,
+      maxDeficitWhenIncluded: dPlus === 0 ? 0 : dPlus,
+      maxTolerableLoss,
+      safeAfterLoss,
+      slackAfterLoss,
+      isSpof,
+    });
+  }
+
+  return {
+    safe: globalSafe,
+    slack: globalSlack,
+    maxDeficit: globalMaxDeficit === 0 ? 0 : globalMaxDeficit,
+    delta,
+    criticalSpofs,
+    resources: items,
+  };
+}

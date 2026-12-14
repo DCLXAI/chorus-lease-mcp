@@ -10,9 +10,13 @@ import {
   solveMaxDeficit,
   minimizeCore,
   solveMatching,
+  solveMinCostMatching,
+  computeSensitivityMap,
+  MAX_COST_MAGNITUDE,
 } from "../core/solver.mjs";
 import { MemoryStore } from "../store/file-store.mjs";
 import { mintLeaseToken, verifyLeaseToken } from "./token.mjs";
+import { matchGlob } from "./glob.mjs";
 
 const ACTIVE_STATUSES = new Set(["ISSUED", "CHOSEN", "BOUND"]);
 const MAX_AUDIT_ENTRIES = 200;
@@ -168,7 +172,26 @@ export class ChorusLeaseBroker {
         if (!resSetAll.has(rid)) throw new Error(`Unknown resource id: "${rid}"`);
         uniqueRes.add(rid);
       }
-      norm.push({ name, resources: Array.from(uniqueRes) });
+      const resList = Array.from(uniqueRes);
+      let costs = null;
+      if (o.costs !== undefined && o.costs !== null) {
+        if (typeof o.costs !== "object" || Array.isArray(o.costs)) {
+          throw new TypeError(`Option "${name}" costs must be a plain object mapping resourceId -> number`);
+        }
+        costs = Object.create(null);
+        for (const [rid, val] of Object.entries(o.costs)) {
+          if (!uniqueRes.has(rid)) {
+            throw new Error(`Cost key "${rid}" is not in option "${name}" resources`);
+          }
+          if (typeof val !== "number" || !Number.isFinite(val) || Math.abs(val) > MAX_COST_MAGNITUDE) {
+            throw new RangeError(
+              `Cost for "${rid}" in option "${name}" must be finite with |cost| <= ${MAX_COST_MAGNITUDE}`
+            );
+          }
+          costs[rid] = val;
+        }
+      }
+      norm.push(costs ? { name, resources: resList, costs } : { name, resources: resList });
     }
     return norm;
   }
@@ -244,6 +267,13 @@ export class ChorusLeaseBroker {
           throw new RangeError(`Capacity for "${item.id}" must be a positive safe integer`);
         }
         const tags = Array.isArray(item.tags) ? item.tags.filter((t) => typeof t === "string") : [];
+        const paths = Array.isArray(item.paths)
+          ? Array.from(new Set(item.paths.filter((p) => typeof p === "string" && p.length > 0)))
+          : [];
+        const cost = item.cost === undefined ? 0 : item.cost;
+        if (typeof cost !== "number" || !Number.isFinite(cost) || Math.abs(cost) > MAX_COST_MAGNITUDE) {
+          throw new RangeError(`Cost for "${item.id}" must be finite with |cost| <= ${MAX_COST_MAGNITUDE}`);
+        }
 
         const existing = resMap.get(item.id);
         if (existing) {
@@ -258,17 +288,19 @@ export class ChorusLeaseBroker {
           }
           totalCap += diff;
           existing.capacity = cap;
-          if (tags.length > 0) existing.tags = Array.from(new Set([...existing.tags, ...tags]));
-          updated.push({ id: existing.id, capacity: existing.capacity });
+          if (item.cost !== undefined) existing.cost = cost;
+          if (tags.length > 0) existing.tags = Array.from(new Set([...(existing.tags || []), ...tags]));
+          if (paths.length > 0) existing.paths = Array.from(new Set([...(existing.paths || []), ...paths]));
+          updated.push({ id: existing.id, capacity: existing.capacity, cost: existing.cost ?? 0, paths: existing.paths || [] });
         } else {
           if (totalCap > Number.MAX_SAFE_INTEGER - cap) {
             throw new RangeError("Total resource capacity exceeds MAX_SAFE_INTEGER");
           }
           totalCap += cap;
-          const rec = { id: item.id, capacity: cap, initialCapacity: cap, tags };
+          const rec = { id: item.id, capacity: cap, initialCapacity: cap, cost, tags, paths };
           state.resources.push(rec);
           resMap.set(item.id, rec);
-          added.push({ id: rec.id, capacity: rec.capacity });
+          added.push({ id: rec.id, capacity: rec.capacity, cost: rec.cost, paths: rec.paths });
         }
       }
 
@@ -427,7 +459,7 @@ export class ChorusLeaseBroker {
       if (lease.status === "EXPIRED") {
         return { commit: expiredCount > 0, value: { error: `Lease ${lease.leaseId} has expired` } };
       }
-      if (lease.status === "RETURNED" || lease.status === "REVOKED" || lease.status === "COMPLETED") {
+      if (!ACTIVE_STATUSES.has(lease.status)) {
         throw new Error(`Cannot commit choice on lease in status ${lease.status}`);
       }
       const opt = lease.options.find((o) => o.name === optionName);
@@ -519,6 +551,9 @@ export class ChorusLeaseBroker {
           `Cannot revoke committed/bound lease ${lease.leaseId}; holder must call completeLease() or expire`
         );
       }
+      if (lease.status === "DELEGATED") {
+        throw new Error(`Cannot revoke delegated lease ${lease.leaseId}; control transferred to ${lease.delegatedTo}`);
+      }
       if (lease.status === "REVOKED") {
         return {
           commit: expiredCount > 0,
@@ -585,7 +620,13 @@ export class ChorusLeaseBroker {
       if (!ACTIVE_STATUSES.has(lease.status)) {
         throw new Error(`Cannot renew lease ${lease.leaseId} in status ${lease.status}`);
       }
-      lease.expiresAt = now + ttl;
+      const nextExpiresAt = now + ttl;
+      if (typeof lease.maxExpiresAt === "number" && nextExpiresAt > lease.maxExpiresAt) {
+        throw new RangeError(
+          `Cannot renew attenuated delegated lease ${lease.leaseId} past inherited expiry ceiling (${lease.maxExpiresAt})`
+        );
+      }
+      lease.expiresAt = nextExpiresAt;
       lease.tokenEpoch = (lease.tokenEpoch || 1) + 1;
       lease.updatedAt = now;
       const refreshedToken = mintLeaseToken(
@@ -593,6 +634,8 @@ export class ChorusLeaseBroker {
           leaseId: lease.leaseId,
           agentId: lease.agentId,
           options: lease.options,
+          ...(lease.delegatedFrom ? { delegatedFrom: lease.delegatedFrom } : {}),
+          ...(typeof lease.maxExpiresAt === "number" ? { maxExpiresAt: lease.maxExpiresAt } : {}),
           tokenEpoch: lease.tokenEpoch,
           issuedAt: lease.issuedAt,
           expiresAt: lease.expiresAt,
@@ -614,13 +657,156 @@ export class ChorusLeaseBroker {
     });
   }
 
+  // Monotone Attenuated Sub-Lease Delegation:
+  // Transfers a parent's active ISSUED/CHOSEN lease to a child agent with a strict subset of options
+  // (C_child ⊆ C_parent) and TTL <= parent's remaining TTL.
+  // Provably preserves CHORUS safety in O(1) without re-running the solver!
+  delegateLease({ parentLeaseId, parentAgentId, parentLeaseToken, childAgentId, optionNames, ttlMs }) {
+    assertNonEmptyString(childAgentId, "childAgentId");
+    if (!Array.isArray(optionNames) || optionNames.length === 0) {
+      throw new Error("optionNames must be a non-empty array of option names from the parent lease");
+    }
+    const now = this.#now();
+    const secretHex = this.#store.getSecretHex();
+
+    return this.#store.transact((state) => {
+      this.#sweepExpired(state, now);
+      const parent = this.#findActiveLease(state, { leaseId: parentLeaseId, agentId: parentAgentId });
+      this.#verifyHolderToken(parentLeaseToken, parent);
+
+      if (parent.status !== "ISSUED" && parent.status !== "CHOSEN") {
+        throw new Error(`Cannot delegate lease ${parent.leaseId} in status ${parent.status}`);
+      }
+      if (childAgentId === parent.agentId) {
+        throw new Error("childAgentId must differ from parent agentId");
+      }
+      if (state.leases.some((l) => l.agentId === childAgentId && ACTIVE_STATUSES.has(l.status))) {
+        throw new Error(`Child agent "${childAgentId}" already holds an active lease`);
+      }
+
+      const parentAllowed = parent.status === "CHOSEN"
+        ? parent.options.filter((o) => o.name === parent.chosenOption)
+        : parent.options;
+      const allowedByName = new Map(parentAllowed.map((o) => [o.name, o]));
+
+      const seenNames = new Set();
+      const childOptions = [];
+      for (const name of optionNames) {
+        assertNonEmptyString(name, "option name");
+        if (seenNames.has(name)) throw new Error(`Duplicate delegated option name "${name}"`);
+        const srcOpt = allowedByName.get(name);
+        if (!srcOpt) {
+          throw new Error(
+            `Cannot widen delegation: option "${name}" is not available in parent lease ${parent.leaseId}`
+          );
+        }
+        seenNames.add(name);
+        childOptions.push(
+          srcOpt.costs
+            ? { name: srcOpt.name, resources: srcOpt.resources.slice(), costs: { ...srcOpt.costs } }
+            : { name: srcOpt.name, resources: srcOpt.resources.slice() }
+        );
+      }
+
+      const remainingParentTtl = parent.expiresAt - now;
+      if (remainingParentTtl <= 0) {
+        throw new Error(`Parent lease ${parent.leaseId} has expired`);
+      }
+      let childExpiresAt = parent.expiresAt;
+      if (ttlMs !== undefined) {
+        const reqTtl = this.#validateTtl(ttlMs);
+        if (now + reqTtl > parent.expiresAt) {
+          throw new RangeError(
+            `Delegated TTL (${reqTtl}ms) cannot exceed parent lease remaining TTL (${remainingParentTtl}ms)`
+          );
+        }
+        childExpiresAt = now + reqTtl;
+      }
+
+      const childLeaseId = `ls_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+      const wasChosen = parent.status === "CHOSEN";
+      const childStatus = wasChosen ? "CHOSEN" : "ISSUED";
+      const childChosen = wasChosen ? childOptions[0].name : null;
+      // Strict monotone temporal attenuation ceiling: T_child <= T_parent across renewals & further delegations
+      const inheritedCeiling = typeof parent.maxExpiresAt === "number"
+        ? Math.min(parent.maxExpiresAt, parent.expiresAt)
+        : parent.expiresAt;
+
+      parent.status = "DELEGATED";
+      parent.delegatedTo = childLeaseId;
+      parent.updatedAt = now;
+
+      const childLease = {
+        leaseId: childLeaseId,
+        agentId: childAgentId,
+        options: childOptions,
+        status: childStatus,
+        chosenOption: childChosen,
+        boundResource: null,
+        delegatedFrom: parent.leaseId,
+        maxExpiresAt: inheritedCeiling,
+        tokenEpoch: 1,
+        issuedAt: now,
+        expiresAt: childExpiresAt,
+        updatedAt: now,
+      };
+      state.leases.push(childLease);
+
+      const leaseToken = mintLeaseToken(
+        {
+          leaseId: childLeaseId,
+          agentId: childAgentId,
+          options: childOptions,
+          delegatedFrom: parent.leaseId,
+          maxExpiresAt: inheritedCeiling,
+          tokenEpoch: 1,
+          issuedAt: now,
+          expiresAt: childExpiresAt,
+          stateVersion: state.stateVersion + 1,
+        },
+        secretHex
+      );
+
+      appendAudit(state, {
+        type: "LEASE_DELEGATED",
+        parentLeaseId: parent.leaseId,
+        parentAgentId: parent.agentId,
+        childLeaseId,
+        childAgentId,
+        options: childOptions.length,
+        expiresAt: childExpiresAt,
+      }, now);
+
+      return {
+        commit: true,
+        value: {
+          delegated: true,
+          parentLeaseId: parent.leaseId,
+          leaseId: childLeaseId,
+          agentId: childAgentId,
+          status: childStatus,
+          chosenOption: childChosen,
+          options: childOptions,
+          delegatedFrom: parent.leaseId,
+          issuedAt: now,
+          expiresAt: childExpiresAt,
+          leaseToken,
+        },
+      };
+    });
+  }
+
   // Settlement: preview=true gives tentative matching; preview=false binds ALL active committed leases!
-  settle({ preview = false } = {}) {
+  // When optimizeCost=true (default), uses exact Min-Cost Max-Flow to minimize total assignment cost
+  // while mathematically guaranteeing 0 cancellations!
+  settle({ preview = false, optimizeCost = true } = {}) {
     const now = this.#now();
     return this.#store.transact((state) => {
       const expiredCount = this.#sweepExpired(state, now);
       const capMap = new Map(state.resources.map((r) => [r.id, r.capacity]));
+      const costMap = new Map(state.resources.map((r) => [r.id, r.cost ?? 0]));
       const alreadyBound = {};
+      let boundCost = 0;
       const toMatch = [];
       const uncommitted = [];
 
@@ -628,12 +814,18 @@ export class ChorusLeaseBroker {
         if (l.status === "BOUND") {
           alreadyBound[l.agentId] = l.boundResource;
           capMap.set(l.boundResource, capMap.get(l.boundResource) - 1);
+          const opt = l.options.find((o) => o.name === l.chosenOption);
+          const edgeCost = opt && opt.costs && Object.prototype.hasOwnProperty.call(opt.costs, l.boundResource)
+            ? opt.costs[l.boundResource]
+            : (costMap.get(l.boundResource) ?? 0);
+          boundCost += edgeCost;
         } else if (l.status === "CHOSEN") {
           const opt = l.options.find((o) => o.name === l.chosenOption);
-          toMatch.push({ lease: l, userId: l.agentId, resources: opt.resources.slice() });
+          toMatch.push({ lease: l, userId: l.agentId, resources: opt.resources.slice(), costs: opt.costs || null });
         } else if (l.status === "ISSUED") {
           if (l.options.length === 1) {
-            toMatch.push({ lease: l, userId: l.agentId, resources: l.options[0].resources.slice() });
+            const opt = l.options[0];
+            toMatch.push({ lease: l, userId: l.agentId, resources: opt.resources.slice(), costs: opt.costs || null });
           } else {
             uncommitted.push(l.agentId);
           }
@@ -644,8 +836,14 @@ export class ChorusLeaseBroker {
         throw new Error(`Cannot finalize settlement while agents remain uncommitted: ${uncommitted.join(", ")}`);
       }
 
-      const remResources = state.resources.map((r) => ({ id: r.id, capacity: capMap.get(r.id) }));
-      const matchRes = solveMatching(remResources, toMatch);
+      const remResources = state.resources.map((r) => ({
+        id: r.id,
+        capacity: capMap.get(r.id),
+        cost: r.cost ?? 0,
+      }));
+      const matchRes = optimizeCost
+        ? solveMinCostMatching(remResources, toMatch)
+        : solveMatching(remResources, toMatch);
       if (!matchRes.matched) {
         throw new Error("Internal invariant violation: active leases failed capacitated settlement");
       }
@@ -662,8 +860,10 @@ export class ChorusLeaseBroker {
         }
       }
 
+      const totalCost = optimizeCost ? (boundCost + matchRes.totalCost) : null;
+
       if (!preview) {
-        appendAudit(state, { type: "SETTLED", boundCount: Object.keys(assignments).length }, now);
+        appendAudit(state, { type: "SETTLED", boundCount: Object.keys(assignments).length, totalCost }, now);
       }
 
       return {
@@ -671,11 +871,177 @@ export class ChorusLeaseBroker {
         value: {
           preview,
           settled: !preview,
+          optimizeCost,
+          totalCost: totalCost === 0 ? 0 : totalCost,
           assignments,
           uncommittedAgents: uncommitted,
         },
       };
     });
+  }
+
+  #computeSensitivityFromState(state, delta) {
+    const model = this.#buildEffectiveModel(state);
+    const resMap = computeSensitivityMap(model.resources, model.grants, { delta });
+
+    const boundCounts = new Map();
+    for (const l of state.leases) {
+      if (l.status === "BOUND" && l.boundResource !== null) {
+        boundCounts.set(l.boundResource, (boundCounts.get(l.boundResource) || 0) + 1);
+      }
+    }
+    const rawCap = new Map(state.resources.map((r) => [r.id, r.capacity]));
+    const globalD = resMap.maxDeficit ?? 0;
+
+    const enriched = resMap.resources.map((item) => {
+      const bound = boundCounts.get(item.id) || 0;
+      const totalCapacity = rawCap.get(item.id) ?? item.capacity;
+      const availableCapacity = item.capacity;
+      const effectiveLoss = Math.min(delta, totalCapacity);
+      const boundShortfall = Math.max(0, effectiveLoss - availableCapacity);
+
+      // Exact combined deficit theorem (handles bound + unbound demand jointly without clamping loss to availableCapacity!):
+      // D'(r, delta) = max(D*, D_r^+ + effectiveLoss)
+      const newMaxDeficit = Math.max(globalD, item.maxDeficitWhenIncluded + effectiveLoss);
+      const safeAfterLoss = newMaxDeficit <= 0;
+      const slackAfterLoss = newMaxDeficit === 0 ? 0 : -newMaxDeficit;
+      const isSpof = resMap.safe && totalCapacity > 0 && item.maxTolerableLoss === 0;
+
+      return {
+        ...item,
+        totalCapacity,
+        boundCount: bound,
+        availableCapacity,
+        boundShortfall,
+        safeAfterLoss,
+        slackAfterLoss,
+        isSpof,
+      };
+    });
+    const criticalSpofs = enriched.filter((x) => x.isSpof).map((x) => x.id);
+
+    return {
+      stateVersion: state.stateVersion,
+      safe: resMap.safe,
+      slack: resMap.slack,
+      maxDeficit: resMap.maxDeficit,
+      delta,
+      criticalSpofs,
+      resources: enriched,
+    };
+  }
+
+  #computeAnalysisFromState(state) {
+    const model = this.#buildEffectiveModel(state);
+    const analysis = solveMaxDeficit(model.resources, model.grants);
+    const minimalCore = analysis.safe ? null : minimizeCore(model.resources, model.grants);
+
+    const counts = { ISSUED: 0, CHOSEN: 0, BOUND: 0, DELEGATED: 0, RETURNED: 0, REVOKED: 0, COMPLETED: 0, EXPIRED: 0 };
+    for (const l of state.leases) {
+      counts[l.status] = (counts[l.status] || 0) + 1;
+    }
+
+    return {
+      stateVersion: state.stateVersion,
+      safe: analysis.safe,
+      slack: analysis.slack,
+      maxDeficit: analysis.maxDeficit,
+      criticalResources: analysis.criticalResources,
+      witness: analysis.witness,
+      minimalCore,
+      leaseCounts: counts,
+      resources: state.resources.map((r) => ({
+        id: r.id,
+        capacity: r.capacity,
+        cost: r.cost ?? 0,
+        tags: (r.tags || []).slice(),
+        paths: (r.paths || []).slice(),
+      })),
+      activeLeases: state.leases
+        .filter((l) => ACTIVE_STATUSES.has(l.status))
+        .map((l) => ({
+          leaseId: l.leaseId,
+          agentId: l.agentId,
+          status: l.status,
+          chosenOption: l.chosenOption,
+          boundResource: l.boundResource,
+          expiresAt: l.expiresAt,
+          maxExpiresAt: l.maxExpiresAt ?? null,
+          delegatedFrom: l.delegatedFrom ?? null,
+          options: l.options.map((o) => ({ name: o.name, resources: o.resources.slice() })),
+        })),
+    };
+  }
+
+  #resolveManagedInState(state, relPath, prefix = "file:") {
+    const exactId = `${prefix}${relPath}`;
+    const isWin = process.platform === "win32";
+    const matched = [];
+
+    for (const r of state.resources) {
+      if (isWin && r.id.startsWith(prefix)) {
+        if (r.id.toLowerCase() === exactId.toLowerCase()) {
+          matched.push(r.id);
+          continue;
+        }
+      } else if (r.id === exactId) {
+        matched.push(r.id);
+        continue;
+      }
+
+      if (Array.isArray(r.paths) && r.paths.length > 0) {
+        for (const pat of r.paths) {
+          if (matchGlob(pat, relPath, { ignoreCase: isWin })) {
+            matched.push(r.id);
+            break;
+          }
+        }
+      }
+    }
+    return matched;
+  }
+
+  // Cluster-wide SPOF Sensitivity Map (uses O(n * 2^b) Forward-Backward Frontier DP for low-width graphs!)
+  sensitivityMap({ delta = 1 } = {}) {
+    if (!Number.isSafeInteger(delta) || delta < 1) {
+      throw new RangeError("delta must be a positive safe integer");
+    }
+    const now = this.#now();
+    return this.#store.transact((state) => {
+      const expiredCount = this.#sweepExpired(state, now);
+      return {
+        commit: expiredCount > 0,
+        value: this.#computeSensitivityFromState(state, delta),
+      };
+    });
+  }
+
+  // Atomic coherent snapshot for Dashboard / Observability (single stateVersion & timestamp)
+  getDashboardSnapshot({ delta = 1, auditLimit = 50 } = {}) {
+    if (!Number.isSafeInteger(delta) || delta < 1) {
+      throw new RangeError("delta must be a positive safe integer");
+    }
+    const now = this.#now();
+    return this.#store.transact((state) => {
+      const expiredCount = this.#sweepExpired(state, now);
+      return {
+        commit: expiredCount > 0,
+        value: {
+          stateVersion: state.stateVersion,
+          evaluatedAt: now,
+          analysis: this.#computeAnalysisFromState(state),
+          sensitivity: this.#computeSensitivityFromState(state, delta),
+          audit: state.audit.slice(-auditLimit),
+        },
+      };
+    });
+  }
+
+  // Resolve a workspace-relative file path to all matching managed CHORUS resource IDs
+  // (checks both exact `file:<relPath>` and registered `paths` glob bundles!).
+  resolveManagedFileResources(relPath, { prefix = "file:" } = {}) {
+    const state = this.#store.read();
+    return this.#resolveManagedInState(state, relPath, prefix);
   }
 
   simulateResourceLoss(resourceId, delta = 1) {
@@ -693,6 +1059,9 @@ export class ChorusLeaseBroker {
       }
       const model = this.#buildEffectiveModel(state, { resourceDelta: { id: resourceId, delta: -delta } });
       if (model.impossibleCapacity) {
+        // Compute exact combined deficit (bound shortfall + unbound demand) matching sensitivityMap()!
+        const sens = this.#computeSensitivityFromState(state, delta);
+        const entry = sens.resources.find((x) => x.id === resourceId);
         return {
           commit: expiredCount > 0,
           value: {
@@ -700,7 +1069,8 @@ export class ChorusLeaseBroker {
             delta,
             newCapacity: r.capacity - delta,
             safe: false,
-            slack: -(delta - model.remaining),
+            slack: entry.slackAfterLoss,
+            boundShortfall: entry.boundShortfall,
             reason: "Already bound leases exceed reduced capacity",
             witness: null,
           },
@@ -715,6 +1085,7 @@ export class ChorusLeaseBroker {
           newCapacity: r.capacity - delta,
           safe: analysis.safe,
           slack: analysis.slack,
+          boundShortfall: 0,
           criticalResources: analysis.criticalResources,
           witness: analysis.witness,
         },
@@ -762,39 +1133,9 @@ export class ChorusLeaseBroker {
     const now = this.#now();
     return this.#store.transact((state) => {
       const expiredCount = this.#sweepExpired(state, now);
-      const model = this.#buildEffectiveModel(state);
-      const analysis = solveMaxDeficit(model.resources, model.grants);
-      const minimalCore = analysis.safe ? null : minimizeCore(model.resources, model.grants);
-
-      const counts = { ISSUED: 0, CHOSEN: 0, BOUND: 0, RETURNED: 0, REVOKED: 0, COMPLETED: 0, EXPIRED: 0 };
-      for (const l of state.leases) {
-        counts[l.status] = (counts[l.status] || 0) + 1;
-      }
-
       return {
         commit: expiredCount > 0,
-        value: {
-          stateVersion: state.stateVersion,
-          safe: analysis.safe,
-          slack: analysis.slack,
-          maxDeficit: analysis.maxDeficit,
-          criticalResources: analysis.criticalResources,
-          witness: analysis.witness,
-          minimalCore,
-          leaseCounts: counts,
-          resources: state.resources.map((r) => ({ id: r.id, capacity: r.capacity, tags: r.tags.slice() })),
-          activeLeases: state.leases
-            .filter((l) => ACTIVE_STATUSES.has(l.status))
-            .map((l) => ({
-              leaseId: l.leaseId,
-              agentId: l.agentId,
-              status: l.status,
-              chosenOption: l.chosenOption,
-              boundResource: l.boundResource,
-              expiresAt: l.expiresAt,
-              options: l.options.map((o) => ({ name: o.name, resources: o.resources.slice() })),
-            })),
-        },
+        value: this.#computeAnalysisFromState(state),
       };
     });
   }
@@ -810,6 +1151,213 @@ export class ChorusLeaseBroker {
       const expiredCount = this.#sweepExpired(state, now);
       return { commit: expiredCount > 0, value: structuredClone(state) };
     });
+  }
+
+  #authorizeResourceInState(state, {
+    agentId,
+    resourceId,
+    leaseToken,
+    strict,
+    autoCommit,
+    now,
+    expiredCount,
+  }) {
+    const isWinFile = process.platform === "win32" && resourceId.startsWith("file:");
+    const managed = state.resources.find((r) =>
+      isWinFile && r.id.startsWith("file:")
+        ? r.id.toLowerCase() === resourceId.toLowerCase()
+        : r.id === resourceId
+    );
+    const canonicalResourceId = managed ? managed.id : resourceId;
+
+    if (!managed) {
+      if (!strict) {
+        return {
+          commit: expiredCount > 0,
+          value: { allowed: true, managed: false, resourceId: canonicalResourceId, reason: "Resource is not managed by CHORUS" },
+        };
+      }
+      return {
+        commit: expiredCount > 0,
+        value: { allowed: false, managed: false, resourceId: canonicalResourceId, code: "UNMANAGED_STRICT", reason: `Resource "${resourceId}" is not registered in strict mode` },
+      };
+    }
+
+    const lease = state.leases.find((l) => l.agentId === agentId && ACTIVE_STATUSES.has(l.status));
+    if (!lease) {
+      const hadExpired = state.leases.some((l) => l.agentId === agentId && l.status === "EXPIRED");
+      return {
+        commit: expiredCount > 0,
+        value: {
+          allowed: false,
+          managed: true,
+          resourceId: canonicalResourceId,
+          code: hadExpired ? "LEASE_EXPIRED" : "NO_ACTIVE_LEASE",
+          reason: hadExpired
+            ? `Lease for agent "${agentId}" has expired; call chorus_reserve_lease again`
+            : `Agent "${agentId}" holds no active CHORUS lease covering "${canonicalResourceId}"`,
+        },
+      };
+    }
+
+    try {
+      this.#verifyHolderToken(leaseToken, lease);
+    } catch (err) {
+      return {
+        commit: expiredCount > 0,
+        value: { allowed: false, managed: true, resourceId: canonicalResourceId, code: "INVALID_TOKEN", reason: err.message },
+      };
+    }
+
+    // Case 1: Already BOUND to a concrete resource
+    if (lease.status === "BOUND") {
+      if (lease.boundResource === canonicalResourceId) {
+        return {
+          commit: expiredCount > 0,
+          value: { allowed: true, managed: true, status: "BOUND", leaseId: lease.leaseId, resourceId: canonicalResourceId, boundResource: canonicalResourceId },
+        };
+      }
+      return {
+        commit: expiredCount > 0,
+        value: {
+          allowed: false,
+          managed: true,
+          resourceId: canonicalResourceId,
+          code: "BOUND_TO_OTHER_RESOURCE",
+          reason: `Agent "${agentId}" is bound to "${lease.boundResource}" and cannot access "${canonicalResourceId}"`,
+        },
+      };
+    }
+
+    // Case 2: ISSUED (uncommitted) — enforce commit-before-write (atomically, without mutating on failure!)
+    let pendingAutoCommitOption = null;
+    let effectiveChosenOption = lease.chosenOption;
+
+    if (lease.status === "ISSUED") {
+      const matchingOpts = lease.options.filter((o) => o.resources.includes(canonicalResourceId));
+      if (matchingOpts.length === 0) {
+        return {
+          commit: expiredCount > 0,
+          value: {
+            allowed: false,
+            managed: true,
+            resourceId: canonicalResourceId,
+            code: "RESOURCE_NOT_IN_LEASE",
+            reason: `Resource "${canonicalResourceId}" is not in any granted option for agent "${agentId}"`,
+          },
+        };
+      }
+      if (matchingOpts.length === 1 && (autoCommit || lease.options.length === 1)) {
+        pendingAutoCommitOption = matchingOpts[0].name;
+        effectiveChosenOption = matchingOpts[0].name;
+      } else {
+        return {
+          commit: expiredCount > 0,
+          value: {
+            allowed: false,
+            managed: true,
+            resourceId: canonicalResourceId,
+            code: "COMMIT_REQUIRED",
+            reason: `Agent "${agentId}" must call chorus_commit_choice before accessing "${canonicalResourceId}"`,
+            candidateOptions: matchingOpts.map((o) => o.name),
+          },
+        };
+      }
+    }
+
+    // Case 3: Verify resource belongs to committed option AND check Online Safe Binding Theorem!
+    const chosenOpt = lease.options.find((o) => o.name === effectiveChosenOption);
+    if (!chosenOpt.resources.includes(canonicalResourceId)) {
+      return {
+        commit: expiredCount > 0,
+        value: {
+          allowed: false,
+          managed: true,
+          resourceId: canonicalResourceId,
+          code: "OUTSIDE_COMMITTED_OPTION",
+          reason: `Agent "${agentId}" committed to option "${effectiveChosenOption}" (${chosenOpt.resources.join(", ")}), which excludes "${canonicalResourceId}"`,
+        },
+      };
+    }
+
+    // Online Safe Binding Theorem: Safe(U \ {u}, R[cap(r) - 1])
+    const bindModel = this.#buildEffectiveModel(state, {
+      excludeLeaseId: lease.leaseId,
+      resourceDelta: { id: canonicalResourceId, delta: -1 },
+    });
+    if (bindModel.impossibleCapacity) {
+      return {
+        commit: expiredCount > 0,
+        value: {
+          allowed: false,
+          managed: true,
+          resourceId: canonicalResourceId,
+          code: "CAPACITY_EXHAUSTED",
+          reason: `Resource "${canonicalResourceId}" has 0 remaining unbound capacity`,
+        },
+      };
+    }
+
+    const safeCheck = checkSafety(bindModel.resources, bindModel.grants);
+    if (!safeCheck.safe) {
+      const safeAlternatives = [];
+      for (const altRes of chosenOpt.resources) {
+        if (altRes === canonicalResourceId) continue;
+        const altModel = this.#buildEffectiveModel(state, {
+          excludeLeaseId: lease.leaseId,
+          resourceDelta: { id: altRes, delta: -1 },
+        });
+        if (!altModel.impossibleCapacity && checkSafety(altModel.resources, altModel.grants).safe) {
+          safeAlternatives.push(altRes);
+        }
+      }
+      return {
+        commit: expiredCount > 0,
+        value: {
+          allowed: false,
+          managed: true,
+          resourceId: canonicalResourceId,
+          code: "PREMATURE_BINDING_CONFLICT",
+          reason: `Binding "${agentId}" to "${canonicalResourceId}" now would violate an uncommitted peer's CHORUS guarantee`,
+          safeAlternatives,
+          witness: safeCheck.witness,
+        },
+      };
+    }
+
+    // Atomic transition: apply auto-commit (if any) + ONLINE_BOUND together!
+    if (pendingAutoCommitOption !== null) {
+      lease.chosenOption = pendingAutoCommitOption;
+      appendAudit(state, {
+        type: "AUTO_COMMITTED",
+        leaseId: lease.leaseId,
+        agentId,
+        optionName: lease.chosenOption,
+      }, now);
+    }
+    lease.boundResource = canonicalResourceId;
+    lease.status = "BOUND";
+    lease.updatedAt = now;
+    appendAudit(state, {
+      type: "ONLINE_BOUND",
+      leaseId: lease.leaseId,
+      agentId,
+      resourceId: canonicalResourceId,
+      optionName: lease.chosenOption,
+    }, now);
+
+    return {
+      commit: true,
+      value: {
+        allowed: true,
+        managed: true,
+        status: "BOUND",
+        leaseId: lease.leaseId,
+        resourceId: canonicalResourceId,
+        chosenOption: lease.chosenOption,
+        boundResource: canonicalResourceId,
+      },
+    };
   }
 
   // Hard PreToolUse Hook Enforcement:
@@ -831,194 +1379,67 @@ export class ChorusLeaseBroker {
 
     return this.#store.transact((state) => {
       const expiredCount = this.#sweepExpired(state, now);
-      const isWinFile = process.platform === "win32" && resourceId.startsWith("file:");
-      const managed = state.resources.find((r) =>
-        isWinFile && r.id.startsWith("file:")
-          ? r.id.toLowerCase() === resourceId.toLowerCase()
-          : r.id === resourceId
-      );
-      const canonicalResourceId = managed ? managed.id : resourceId;
-
-      if (!managed) {
-        if (!strict) {
-          return {
-            commit: expiredCount > 0,
-            value: { allowed: true, managed: false, reason: "Resource is not managed by CHORUS" },
-          };
-        }
-        return {
-          commit: expiredCount > 0,
-          value: { allowed: false, managed: false, code: "UNMANAGED_STRICT", reason: `Resource "${resourceId}" is not registered in strict mode` },
-        };
-      }
-
-      const lease = state.leases.find((l) => l.agentId === agentId && ACTIVE_STATUSES.has(l.status));
-      if (!lease) {
-        const hadExpired = state.leases.some((l) => l.agentId === agentId && l.status === "EXPIRED");
-        return {
-          commit: expiredCount > 0,
-          value: {
-            allowed: false,
-            managed: true,
-            code: hadExpired ? "LEASE_EXPIRED" : "NO_ACTIVE_LEASE",
-            reason: hadExpired
-              ? `Lease for agent "${agentId}" has expired; call chorus_reserve_lease again`
-              : `Agent "${agentId}" holds no active CHORUS lease covering "${resourceId}"`,
-          },
-        };
-      }
-
-      try {
-        this.#verifyHolderToken(leaseToken, lease);
-      } catch (err) {
-        return {
-          commit: expiredCount > 0,
-          value: { allowed: false, managed: true, code: "INVALID_TOKEN", reason: err.message },
-        };
-      }
-
-      // Case 1: Already BOUND to a concrete resource
-      if (lease.status === "BOUND") {
-        if (lease.boundResource === canonicalResourceId) {
-          return {
-            commit: expiredCount > 0,
-            value: { allowed: true, managed: true, status: "BOUND", leaseId: lease.leaseId, boundResource: canonicalResourceId },
-          };
-        }
-        return {
-          commit: expiredCount > 0,
-          value: {
-            allowed: false,
-            managed: true,
-            code: "BOUND_TO_OTHER_RESOURCE",
-            reason: `Agent "${agentId}" is bound to "${lease.boundResource}" and cannot access "${canonicalResourceId}"`,
-          },
-        };
-      }
-
-      // Case 2: ISSUED (uncommitted) — enforce commit-before-write (atomically, without mutating on failure!)
-      let pendingAutoCommitOption = null;
-      let effectiveChosenOption = lease.chosenOption;
-
-      if (lease.status === "ISSUED") {
-        const matchingOpts = lease.options.filter((o) => o.resources.includes(canonicalResourceId));
-        if (matchingOpts.length === 0) {
-          return {
-            commit: expiredCount > 0,
-            value: {
-              allowed: false,
-              managed: true,
-              code: "RESOURCE_NOT_IN_LEASE",
-              reason: `Resource "${canonicalResourceId}" is not in any granted option for agent "${agentId}"`,
-            },
-          };
-        }
-        if (matchingOpts.length === 1 && (autoCommit || lease.options.length === 1)) {
-          pendingAutoCommitOption = matchingOpts[0].name;
-          effectiveChosenOption = matchingOpts[0].name;
-        } else {
-          return {
-            commit: expiredCount > 0,
-            value: {
-              allowed: false,
-              managed: true,
-              code: "COMMIT_REQUIRED",
-              reason: `Agent "${agentId}" must call chorus_commit_choice before accessing "${canonicalResourceId}"`,
-              candidateOptions: matchingOpts.map((o) => o.name),
-            },
-          };
-        }
-      }
-
-      // Case 3: Verify resource belongs to committed option AND check Online Safe Binding Theorem!
-      const chosenOpt = lease.options.find((o) => o.name === effectiveChosenOption);
-      if (!chosenOpt.resources.includes(canonicalResourceId)) {
-        return {
-          commit: expiredCount > 0,
-          value: {
-            allowed: false,
-            managed: true,
-            code: "OUTSIDE_COMMITTED_OPTION",
-            reason: `Agent "${agentId}" committed to option "${effectiveChosenOption}" (${chosenOpt.resources.join(", ")}), which excludes "${canonicalResourceId}"`,
-          },
-        };
-      }
-
-      // Online Safe Binding Theorem: Safe(U \ {u}, R[cap(r) - 1])
-      const bindModel = this.#buildEffectiveModel(state, {
-        excludeLeaseId: lease.leaseId,
-        resourceDelta: { id: canonicalResourceId, delta: -1 },
-      });
-      if (bindModel.impossibleCapacity) {
-        return {
-          commit: expiredCount > 0,
-          value: {
-            allowed: false,
-            managed: true,
-            code: "CAPACITY_EXHAUSTED",
-            reason: `Resource "${canonicalResourceId}" has 0 remaining unbound capacity`,
-          },
-        };
-      }
-
-      const safeCheck = checkSafety(bindModel.resources, bindModel.grants);
-      if (!safeCheck.safe) {
-        const safeAlternatives = [];
-        for (const altRes of chosenOpt.resources) {
-          if (altRes === canonicalResourceId) continue;
-          const altModel = this.#buildEffectiveModel(state, {
-            excludeLeaseId: lease.leaseId,
-            resourceDelta: { id: altRes, delta: -1 },
-          });
-          if (!altModel.impossibleCapacity && checkSafety(altModel.resources, altModel.grants).safe) {
-            safeAlternatives.push(altRes);
-          }
-        }
-        return {
-          commit: expiredCount > 0,
-          value: {
-            allowed: false,
-            managed: true,
-            code: "PREMATURE_BINDING_CONFLICT",
-            reason: `Binding "${agentId}" to "${canonicalResourceId}" now would violate an uncommitted peer's CHORUS guarantee`,
-            safeAlternatives,
-            witness: safeCheck.witness,
-          },
-        };
-      }
-
-      // Atomic transition: apply auto-commit (if any) + ONLINE_BOUND together!
-      if (pendingAutoCommitOption !== null) {
-        lease.chosenOption = pendingAutoCommitOption;
-        appendAudit(state, {
-          type: "AUTO_COMMITTED",
-          leaseId: lease.leaseId,
-          agentId,
-          optionName: lease.chosenOption,
-        }, now);
-      }
-      lease.boundResource = canonicalResourceId;
-      lease.status = "BOUND";
-      lease.updatedAt = now;
-      appendAudit(state, {
-        type: "ONLINE_BOUND",
-        leaseId: lease.leaseId,
+      return this.#authorizeResourceInState(state, {
         agentId,
-        resourceId: canonicalResourceId,
-        optionName: lease.chosenOption,
-      }, now);
+        resourceId,
+        leaseToken,
+        strict,
+        autoCommit,
+        now,
+        expiredCount,
+      });
+    });
+  }
 
-      return {
-        commit: true,
-        value: {
-          allowed: true,
-          managed: true,
-          status: "BOUND",
-          leaseId: lease.leaseId,
-          chosenOption: lease.chosenOption,
-          boundResource: canonicalResourceId,
-        },
-      };
+  // Atomic TOCTOU-free hook enforcement for file paths + glob bundles + explicit IDs inside one lock transaction
+  authorizeHookTargets({
+    agentId,
+    explicitIds = [],
+    relPaths = [],
+    prefix = "file:",
+    leaseToken = null,
+    strict = false,
+    autoCommit = false,
+  }) {
+    assertNonEmptyString(agentId, "agentId");
+    const now = this.#now();
+
+    return this.#store.transact((state) => {
+      const expiredCount = this.#sweepExpired(state, now);
+      const targetSet = new Set(explicitIds);
+      for (const rel of relPaths) {
+        const matched = this.#resolveManagedInState(state, rel, prefix);
+        if (matched.length > 0) {
+          for (const rid of matched) targetSet.add(rid);
+        } else {
+          targetSet.add(`${prefix}${rel}`);
+        }
+      }
+      const targets = Array.from(targetSet);
+      if (targets.length === 0) {
+        return { commit: expiredCount > 0, value: { allowed: true, managed: false, reason: "No target resources" } };
+      }
+      if (targets.length > 1) {
+        return {
+          commit: expiredCount > 0,
+          value: {
+            allowed: false,
+            managed: true,
+            code: "MULTI_RESOURCE_UNSUPPORTED",
+            reason: "A single tool call cannot atomically access multiple distinct managed resources under CHORUS unit-demand leases",
+            resources: targets,
+          },
+        };
+      }
+      return this.#authorizeResourceInState(state, {
+        agentId,
+        resourceId: targets[0],
+        leaseToken,
+        strict,
+        autoCommit,
+        now,
+        expiredCount,
+      });
     });
   }
 }

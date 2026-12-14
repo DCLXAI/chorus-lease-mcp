@@ -44,44 +44,71 @@ function parseArgs(argv) {
 function canonicalizeAbsPath(absPath) {
   try {
     if (existsSync(absPath)) return realpathSync(absPath);
-    const parent = dirname(absPath);
-    if (existsSync(parent)) return join(realpathSync(parent), basename(absPath));
+    const tail = [];
+    let cur = absPath;
+    while (true) {
+      const parent = dirname(cur);
+      if (parent === cur) break;
+      tail.unshift(basename(cur));
+      cur = parent;
+      if (existsSync(cur)) {
+        return join(realpathSync(cur), ...tail);
+      }
+    }
   } catch {}
   return absPath;
 }
 
-function normalizePathResource(rawPath, cwd, prefix) {
+function normalizeRelativePosix(rawPath, cwd) {
   const realCwd = canonicalizeAbsPath(cwd);
   const abs = canonicalizeAbsPath(resolve(realCwd, rawPath));
   let rel = relative(realCwd, abs).replace(/\\/g, "/");
   if (!rel || rel.startsWith("..")) rel = abs.replace(/\\/g, "/");
-  return `${prefix}${rel}`;
+  return rel;
 }
 
-function extractTargetResources(payload, opts) {
-  if (opts.explicitResource) return [opts.explicitResource];
+function extractRawTargets(payload, opts) {
+  if (opts.explicitResource) return { explicitIds: [opts.explicitResource], relPaths: [] };
   const input = (payload && (payload.tool_input || payload.arguments || payload.input)) || {};
-  const targets = [];
+  const explicitIds = [];
+  const relPaths = [];
 
-  // Explicit resourceId / resourceIds fields (e.g., GPU, port, DB tools)
   if (typeof input.resourceId === "string" && input.resourceId.length > 0) {
-    targets.push(input.resourceId);
+    explicitIds.push(input.resourceId);
   }
   if (Array.isArray(input.resourceIds)) {
     for (const r of input.resourceIds) {
-      if (typeof r === "string" && r.length > 0) targets.push(r);
+      if (typeof r === "string" && r.length > 0) explicitIds.push(r);
     }
   }
 
-  // Common coding-agent file edit fields (Claude Code / Codex / Antigravity)
   const pathKeys = ["file_path", "path", "Path", "TargetFile", "target_file", "filename"];
   for (const key of pathKeys) {
     if (typeof input[key] === "string" && input[key].length > 0) {
-      targets.push(normalizePathResource(input[key], opts.cwd, opts.prefix));
+      relPaths.push(normalizeRelativePosix(input[key], opts.cwd));
+    }
+  }
+  const arrayKeys = ["files", "paths", "file_paths", "edits"];
+  for (const key of arrayKeys) {
+    if (Array.isArray(input[key])) {
+      for (const item of input[key]) {
+        if (typeof item === "string" && item.length > 0) {
+          relPaths.push(normalizeRelativePosix(item, opts.cwd));
+        } else if (item && typeof item === "object") {
+          for (const pk of pathKeys) {
+            if (typeof item[pk] === "string" && item[pk].length > 0) {
+              relPaths.push(normalizeRelativePosix(item[pk], opts.cwd));
+            }
+          }
+        }
+      }
     }
   }
 
-  return Array.from(new Set(targets));
+  return {
+    explicitIds: Array.from(new Set(explicitIds)),
+    relPaths: Array.from(new Set(relPaths)),
+  };
 }
 
 function main() {
@@ -103,10 +130,9 @@ function main() {
 
   const agentId = opts.agentId || payload.agent_id || payload.session_id || payload.agentId;
   const leaseToken = opts.leaseToken || payload.lease_token || payload.leaseToken || null;
-  const targets = extractTargetResources(payload, opts);
+  const { explicitIds, relPaths } = extractRawTargets(payload, opts);
 
-  if (targets.length === 0) {
-    // Non-resource tool call (e.g., pure search/read): allow
+  if (explicitIds.length === 0 && relPaths.length === 0) {
     process.exit(0);
   }
 
@@ -122,28 +148,18 @@ function main() {
   const store = new FileStore(opts.statePath);
   const broker = new ChorusLeaseBroker({ store, requireTokens: opts.requireTokens });
 
-  // P0-3: Reject multi-resource tool calls atomically up front (unit-demand lease binds at most 1 managed resource)
-  if (targets.length > 1) {
-    process.stderr.write(JSON.stringify({
-      allowed: false,
-      code: "MULTI_RESOURCE_UNSUPPORTED",
-      reason: "A single tool call cannot atomically access multiple distinct managed resources under CHORUS v0.1 unit-demand leases",
-      agentId,
-      resources: targets,
-    }, null, 2) + "\n");
-    process.exit(2);
-  }
-
-  const resourceId = targets[0];
-  const decision = broker.authorizeToolAccess({
+  // Atomic TOCTOU-free resolution + glob matching + multi-resource fail-closed + Online Safe Binding
+  const decision = broker.authorizeHookTargets({
     agentId,
-    resourceId,
+    explicitIds,
+    relPaths,
+    prefix: opts.prefix,
     leaseToken,
     strict: opts.strict,
     autoCommit: opts.autoCommit,
   });
   if (!decision.allowed) {
-    process.stderr.write(JSON.stringify({ ...decision, agentId, resourceId }, null, 2) + "\n");
+    process.stderr.write(JSON.stringify({ ...decision, agentId }, null, 2) + "\n");
     process.exit(2);
   }
 

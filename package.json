@@ -1,6 +1,6 @@
 {
   "name": "chorus-lease-mcp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Option-Set Capability Lease MCP server & PreToolUse hook for conflict-free parallel AI agents — mathematically guarantees zero deadlocks across all future strategy choices.",
   "type": "module",
   "license": "MIT",
@@ -42,18 +42,23 @@
   "files": [
     "bin/",
     "src/",
+    "docs/",
     "examples/",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE",
     "SECURITY.md"
   ],
   "scripts": {
     "start": "node bin/chorus-lease-mcp.mjs",
-    "test": "node --test test/solver.test.mjs test/broker.test.mjs test/mcp-e2e.test.mjs test/hook-e2e.test.mjs",
+    "test": "node --test test/solver.test.mjs test/broker.test.mjs test/mcp-e2e.test.mjs test/hook-e2e.test.mjs test/dashboard.test.mjs",
     "test:solver": "node --test test/solver.test.mjs",
     "test:broker": "node --test test/broker.test.mjs",
     "test:mcp": "node --test test/mcp-e2e.test.mjs",
     "test:hook": "node --test test/hook-e2e.test.mjs",
+    "test:dashboard": "node --test test/dashboard.test.mjs",
+    "bench": "node bin/chorus-cli.mjs bench",
+    "dashboard": "node bin/chorus-cli.mjs dashboard",
     "example": "node examples/multi-agent-gpu-workflow.mjs"
   }
 }

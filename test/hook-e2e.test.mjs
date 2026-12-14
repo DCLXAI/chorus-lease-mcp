@@ -2,7 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 
 import { FileStore } from "../src/store/file-store.mjs";
@@ -11,7 +12,7 @@ import { ChorusLeaseBroker } from "../src/broker/lease-broker.mjs";
 test("PreToolUse chorus-hook enforces leases, commit-before-write, premature-binding protection, and token verification", () => {
   const tmpDir = mkdtempSync(join(tmpdir(), "chorus-hook-"));
   const statePath = join(tmpDir, "state.json");
-  const hookBin = resolve("bin/chorus-hook.mjs");
+  const hookBin = fileURLToPath(new URL("../bin/chorus-hook.mjs", import.meta.url));
 
   function runHook(args, stdinObj) {
     return spawnSync(process.execPath, [hookBin, "--state", statePath, "--cwd", tmpDir, ...args], {
@@ -91,6 +92,72 @@ test("PreToolUse chorus-hook enforces leases, commit-before-write, premature-bin
       assert.equal(caseCheck.status, 2);
       assert.equal(JSON.parse(caseCheck.stderr).code, "NO_ACTIVE_LEASE");
     }
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("PreToolUse chorus-hook enforces glob module bundles and fails closed on overlapping glob scopes", () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "chorus-glob-hook-"));
+  const statePath = join(tmpDir, "state.json");
+  const hookBin = fileURLToPath(new URL("../bin/chorus-hook.mjs", import.meta.url));
+
+  function runHook(args, stdinObj) {
+    return spawnSync(process.execPath, [hookBin, "--state", statePath, "--cwd", tmpDir, ...args], {
+      input: JSON.stringify(stdinObj),
+      encoding: "utf8",
+    });
+  }
+
+  try {
+    const store = new FileStore(statePath);
+    const broker = new ChorusLeaseBroker({ store });
+    broker.registerResources([
+      { id: "module:auth", capacity: 1, paths: ["src/auth/**"] },
+      { id: "module:billing", capacity: 1, paths: ["src/billing/**"] },
+      { id: "module:shared-overlap", capacity: 1, paths: ["src/auth/shared/**"] },
+    ]);
+
+    broker.reserveLease("auth-bot", [
+      { name: "auth", resources: ["module:auth"] },
+      { name: "billing", resources: ["module:billing"] },
+    ]);
+
+    // 1. Rogue agent editing file inside src/auth/** -> blocked!
+    const rogue = runHook(["--agent", "rogue"], { tool_name: "Edit", tool_input: { file_path: "src/auth/jwt.ts" } });
+    assert.equal(rogue.status, 2);
+    assert.equal(JSON.parse(rogue.stderr).code, "NO_ACTIVE_LEASE");
+
+    // 2. auth-bot auto-commits & binds to module:auth via src/auth/jwt.ts -> ALLOWED!
+    const ok1 = runHook(["--agent", "auth-bot", "--auto-commit"], { tool_name: "Edit", tool_input: { file_path: "src/auth/jwt.ts" } });
+    assert.equal(ok1.status, 0);
+
+    // 3. auth-bot editing a second file in the same bound module:auth bundle -> ALLOWED!
+    const ok2 = runHook(["--agent", "auth-bot"], { tool_name: "Edit", tool_input: { file_path: "src/auth/session/cookie.ts" } });
+    assert.equal(ok2.status, 0);
+
+    // 4. auth-bot trying to edit src/billing/invoice.ts -> BLOCKED (bound to module:auth)!
+    const cross = runHook(["--agent", "auth-bot"], { tool_name: "Edit", tool_input: { file_path: "src/billing/invoice.ts" } });
+    assert.equal(cross.status, 2);
+    assert.equal(JSON.parse(cross.stderr).code, "BOUND_TO_OTHER_RESOURCE");
+
+    // 5. File matching BOTH module:auth and module:shared-overlap -> FAIL CLOSED (MULTI_RESOURCE_UNSUPPORTED)!
+    const overlap = runHook(["--agent", "auth-bot"], { tool_name: "Edit", tool_input: { file_path: "src/auth/shared/types.ts" } });
+    assert.equal(overlap.status, 2);
+    assert.equal(JSON.parse(overlap.stderr).code, "MULTI_RESOURCE_UNSUPPORTED");
+
+    // 6. Multi-file edits array crossing module:auth + module:billing -> FAIL CLOSED (MULTI_RESOURCE_UNSUPPORTED)!
+    const multiEdits = runHook(["--agent", "auth-bot"], {
+      tool_name: "MultiEdit",
+      tool_input: {
+        edits: [
+          { file_path: "src/auth/jwt.ts" },
+          { file_path: "src/billing/invoice.ts" },
+        ],
+      },
+    });
+    assert.equal(multiEdits.status, 2);
+    assert.equal(JSON.parse(multiEdits.stderr).code, "MULTI_RESOURCE_UNSUPPORTED");
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -7,6 +7,7 @@ import { spawn } from "node:child_process";
 
 import { ChorusLeaseBroker } from "../src/broker/lease-broker.mjs";
 import { FileStore, MemoryStore } from "../src/store/file-store.mjs";
+import { matchGlob } from "../src/broker/glob.mjs";
 
 test("full option-set lease lifecycle, HMAC verification, tamper rejection, and safeSubset", () => {
   let fakeNow = 1_700_000_000_000;
@@ -186,4 +187,212 @@ test("FileStore multi-process atomic lock prevents race conditions across 8 para
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("matchGlob supports *, **, ?, Windows case option, and resists ReDoS", () => {
+  assert.equal(matchGlob("src/auth/**", "src/auth/jwt.ts", { ignoreCase: false }), true);
+  assert.equal(matchGlob("src/auth/**", "src/auth/v2/oauth/token.ts", { ignoreCase: false }), true);
+  assert.equal(matchGlob("src/auth/**", "src/billing/stripe.ts", { ignoreCase: false }), false);
+  assert.equal(matchGlob("src/**/test_*.mjs", "src/core/sub/test_1.mjs", { ignoreCase: false }), true);
+  assert.equal(matchGlob("src/a?c.js", "src/abc.js", { ignoreCase: false }), true);
+  assert.equal(matchGlob("src/a?c.js", "src/abbc.js", { ignoreCase: false }), false);
+  assert.equal(matchGlob("SRC/Auth/*.TS", "src/auth/jwt.ts", { ignoreCase: true }), true);
+  assert.equal(matchGlob("SRC/Auth/*.TS", "src/auth/jwt.ts", { ignoreCase: false }), false);
+
+  // Pathological multi-star pattern (would cause catastrophic regex backtracking in naive regex matchers)
+  const t0 = performance.now();
+  const pat = "*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b";
+  const txt = "a".repeat(60);
+  assert.equal(matchGlob(pat, txt, { ignoreCase: false }), false);
+  assert.ok(performance.now() - t0 < 50);
+});
+
+test("weighted Min-Cost settlement minimizes cost across resource defaults and per-agent edge overrides", () => {
+  const broker = new ChorusLeaseBroker({ store: new MemoryStore() });
+  broker.registerResources([
+    { id: "gpu:h100", capacity: 1, cost: 10 },
+    { id: "gpu:a100", capacity: 1, cost: 3 },
+    { id: "gpu:l4", capacity: 1, cost: 1 },
+  ]);
+
+  broker.reserveLease("cheap-job", [
+    { name: "any", resources: ["gpu:h100", "gpu:a100", "gpu:l4"] },
+  ]);
+  broker.reserveLease("premium-job", [
+    {
+      name: "any",
+      resources: ["gpu:h100", "gpu:a100"],
+      costs: { "gpu:h100": -5, "gpu:a100": 4 }, // strongly prefers H100
+    },
+  ]);
+
+  const preview = broker.settle({ preview: true, optimizeCost: true });
+  assert.equal(preview.assignments["premium-job"], "gpu:h100");
+  assert.equal(preview.assignments["cheap-job"], "gpu:l4");
+  assert.equal(preview.totalCost, -4); // -5 + 1
+
+  const settled = broker.settle({ preview: false, optimizeCost: true });
+  assert.equal(settled.settled, true);
+  assert.equal(settled.totalCost, -4);
+  assert.equal(settled.assignments["premium-job"], "gpu:h100");
+  assert.equal(settled.assignments["cheap-job"], "gpu:l4");
+});
+
+test("delegateLease enforces monotone attenuation, TTL cap, parent deactivation, and token auth", () => {
+  let fakeNow = 1_700_000_000_000;
+  const broker = new ChorusLeaseBroker({
+    store: new MemoryStore(),
+    clock: () => fakeNow,
+    requireTokens: true,
+  });
+  broker.registerResources(["A", "B", "C"]);
+
+  const parent = broker.reserveLease("lead-agent", [
+    { name: "optA", resources: ["A"] },
+    { name: "optB", resources: ["B"] },
+  ], { ttlMs: 60_000 });
+  assert.equal(parent.admitted, true);
+
+  // Widening to non-parent option rejected
+  assert.throws(
+    () => broker.delegateLease({
+      parentLeaseId: parent.leaseId,
+      parentLeaseToken: parent.leaseToken,
+      childAgentId: "sub-agent",
+      optionNames: ["optA", "optC"],
+    }),
+    /Cannot widen delegation/
+  );
+
+  // Exceeding parent remaining TTL rejected
+  fakeNow += 20_000;
+  assert.throws(
+    () => broker.delegateLease({
+      parentLeaseId: parent.leaseId,
+      parentLeaseToken: parent.leaseToken,
+      childAgentId: "sub-agent",
+      optionNames: ["optA"],
+      ttlMs: 50_000,
+    }),
+    /cannot exceed parent lease remaining TTL/
+  );
+
+  // Valid attenuated delegation (strict subset optA, 30s <= 40s remaining)
+  const child = broker.delegateLease({
+    parentLeaseId: parent.leaseId,
+    parentLeaseToken: parent.leaseToken,
+    childAgentId: "sub-agent",
+    optionNames: ["optA"],
+    ttlMs: 30_000,
+  });
+  assert.equal(child.delegated, true);
+  assert.equal(child.delegatedFrom, parent.leaseId);
+  assert.equal(child.agentId, "sub-agent");
+  assert.equal(child.expiresAt, fakeNow + 30_000);
+  const verifiedChild = broker.verifyToken(child.leaseToken);
+  assert.equal(verifiedChild.valid, true);
+  assert.equal(verifiedChild.payload.delegatedFrom, parent.leaseId);
+
+  // Parent is DELEGATED -> cannot commit, renew, return, revoke, or access tools!
+  assert.throws(
+    () => broker.commitChoice({ leaseId: parent.leaseId, optionName: "optB", leaseToken: parent.leaseToken }),
+    /status DELEGATED/
+  );
+  assert.throws(
+    () => broker.revokeLease({ leaseId: parent.leaseId }),
+    /Cannot revoke delegated lease/
+  );
+  const parentHook = broker.authorizeToolAccess({ agentId: "lead-agent", resourceId: "A", leaseToken: parent.leaseToken });
+  assert.equal(parentHook.allowed, false);
+  assert.equal(parentHook.code, "NO_ACTIVE_LEASE");
+
+  // Child CAN authorize and bind to A with its attenuated token!
+  const childHook = broker.authorizeToolAccess({ agentId: "sub-agent", resourceId: "A", leaseToken: child.leaseToken });
+  assert.equal(childHook.allowed, true);
+  assert.equal(childHook.boundResource, "A");
+
+  // Because parent attenuated {optA, optB} -> {optA}, B is now free for another agent!
+  const other = broker.reserveLease("peer-agent", [{ name: "onlyB", resources: ["B"] }]);
+  assert.equal(other.admitted, true);
+});
+
+test("sensitivityMap accounts for BOUND leases consistently with simulateResourceLoss", () => {
+  const broker = new ChorusLeaseBroker({ store: new MemoryStore() });
+  broker.registerResources([
+    { id: "R1", capacity: 1 },
+    { id: "R2", capacity: 2 },
+  ]);
+  broker.reserveLease("a1", [{ name: "o1", resources: ["R1"] }]);
+  broker.authorizeToolAccess({ agentId: "a1", resourceId: "R1" }); // BOUND to R1 (1/1)
+
+  const smap = broker.sensitivityMap({ delta: 1 });
+  const r1 = smap.resources.find((r) => r.id === "R1");
+  const r2 = smap.resources.find((r) => r.id === "R2");
+  assert.equal(r1.boundCount, 1);
+  assert.equal(r1.availableCapacity, 0);
+  assert.equal(r1.isSpof, true);
+  assert.equal(r1.safeAfterLoss, false);
+  assert.equal(r1.slackAfterLoss, -1);
+
+  assert.equal(r2.boundCount, 0);
+  assert.equal(r2.isSpof, false);
+  assert.equal(r2.safeAfterLoss, true);
+  assert.equal(r2.maxTolerableLoss, 2);
+});
+
+test("Astra P1 regression fixtures: combined bound+unbound loss deficit, CHOSEN delegation, temporal ceiling, and out-of-workspace glob rejection", () => {
+  // Astra P1-1: totalCapacity=3, bound=2, available=1, unbound singleton=1, delta=2 => final cap=1, demand=3 => slack=-2!
+  let fakeNow = 1_700_000_000_000;
+  const broker = new ChorusLeaseBroker({ store: new MemoryStore(), clock: () => fakeNow });
+  broker.registerResources([{ id: "R", capacity: 3 }]);
+  broker.reserveLease("b1", [{ name: "o", resources: ["R"] }]);
+  broker.reserveLease("b2", [{ name: "o", resources: ["R"] }]);
+  broker.reserveLease("u1", [{ name: "o", resources: ["R"] }]);
+  assert.equal(broker.authorizeToolAccess({ agentId: "b1", resourceId: "R" }).allowed, true);
+  assert.equal(broker.authorizeToolAccess({ agentId: "b2", resourceId: "R" }).allowed, true);
+
+  const sens2 = broker.sensitivityMap({ delta: 2 });
+  const rItem = sens2.resources.find((x) => x.id === "R");
+  assert.equal(rItem.safeAfterLoss, false);
+  assert.equal(rItem.slackAfterLoss, -2);
+  assert.equal(rItem.boundShortfall, 1);
+
+  const sim2 = broker.simulateResourceLoss("R", 2);
+  assert.equal(sim2.safe, false);
+  assert.equal(sim2.slack, -2);
+  assert.equal(sim2.boundShortfall, 1);
+
+  // Astra P1-2 & P1-3: CHOSEN parent delegation preserves status=CHOSEN AND enforces temporal ceiling across renewLease!
+  const b2 = new ChorusLeaseBroker({ store: new MemoryStore(), clock: () => fakeNow, requireTokens: true });
+  b2.registerResources(["X", "Y"]);
+  const parent = b2.reserveLease("lead", [
+    { name: "optX", resources: ["X"] },
+    { name: "optY", resources: ["Y"] },
+  ], { ttlMs: 60_000 });
+  b2.commitChoice({ leaseId: parent.leaseId, optionName: "optX", leaseToken: parent.leaseToken });
+
+  fakeNow += 10_000;
+  const child = b2.delegateLease({
+    parentLeaseId: parent.leaseId,
+    parentLeaseToken: parent.leaseToken,
+    childAgentId: "worker",
+    optionNames: ["optX"],
+    ttlMs: 20_000,
+  });
+  assert.equal(child.status, "CHOSEN");
+  assert.equal(child.chosenOption, "optX");
+
+  // Child CAN renew up to parent's original ceiling (fakeNow + 50_000)...
+  const renOk = b2.renewLease({ leaseId: child.leaseId, leaseToken: child.leaseToken, ttlMs: 40_000 });
+  assert.equal(renOk.expiresAt, fakeNow + 40_000);
+  // ...but CANNOT renew past parent's original ceiling (fakeNow + 50_001)!
+  assert.throws(
+    () => b2.renewLease({ leaseId: child.leaseId, leaseToken: renOk.leaseToken, ttlMs: 55_000 }),
+    /inherited expiry ceiling/
+  );
+
+  // Glob security: workspace-relative "**" MUST NOT match out-of-workspace absolute paths or ".." traversals!
+  assert.equal(matchGlob("**", "/etc/passwd", { ignoreCase: false }), false);
+  assert.equal(matchGlob("**", "C:/Windows/System32/cmd.exe", { ignoreCase: true }), false);
+  assert.equal(matchGlob("src/**", "src/../secret.env", { ignoreCase: false }), false);
 });
