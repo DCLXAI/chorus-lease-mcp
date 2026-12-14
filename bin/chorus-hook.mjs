@@ -136,6 +136,12 @@ function main() {
     process.exit(0);
   }
 
+  // Fast-path for global PreToolUse hooks: if workspace has not initialized .chorus/state.json
+  // and --strict is not set, allow immediately without creating an empty .chorus/ directory.
+  if (!opts.strict && !existsSync(opts.statePath)) {
+    process.exit(0);
+  }
+
   if (!agentId) {
     process.stderr.write(JSON.stringify({
       allowed: false,

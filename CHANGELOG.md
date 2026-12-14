@@ -2,6 +2,12 @@
 
 All notable changes to `chorus-lease-mcp` are documented in this file.
 
+## [0.2.1] - 2026-12-14
+
+### Fixed & Improved
+- **Global `PreToolUse` Hook Fast-Path**: When `--strict` is not enabled and `.chorus/state.json` does not exist in the current workspace, `chorus-hook` now exits `0` immediately without creating an empty `.chorus/` directory in unrelated repos.
+- **npm Registry Config Defaults**: Updated `chorus-cli config <claude|codex|mcp>` to target the published `chorus-lease-mcp` npm package directly.
+
 ## [0.2.0] - 2026-12-14
 
 ### Added

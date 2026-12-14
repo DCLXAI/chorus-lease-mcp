@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
@@ -158,6 +158,30 @@ test("PreToolUse chorus-hook enforces glob module bundles and fails closed on ov
     });
     assert.equal(multiEdits.status, 2);
     assert.equal(JSON.parse(multiEdits.stderr).code, "MULTI_RESOURCE_UNSUPPORTED");
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("PreToolUse chorus-hook global fast-path exits 0 without creating .chorus/ in unmanaged repos (unless --strict)", () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "chorus-uninit-"));
+  const stateDir = join(tmpDir, ".chorus");
+  const statePath = join(stateDir, "state.json");
+  const hookBin = fileURLToPath(new URL("../bin/chorus-hook.mjs", import.meta.url));
+  try {
+    const ok = spawnSync(process.execPath, [hookBin, "--state", statePath, "--cwd", tmpDir, "--agent", "a1"], {
+      input: JSON.stringify({ tool_name: "Edit", tool_input: { file_path: "index.js" } }),
+      encoding: "utf8",
+    });
+    assert.equal(ok.status, 0);
+    assert.equal(existsSync(stateDir), false, "Non-strict hook must not litter .chorus/ in unmanaged repos");
+
+    const blocked = spawnSync(process.execPath, [hookBin, "--state", statePath, "--cwd", tmpDir, "--agent", "a1", "--strict"], {
+      input: JSON.stringify({ tool_name: "Edit", tool_input: { file_path: "index.js" } }),
+      encoding: "utf8",
+    });
+    assert.equal(blocked.status, 2);
+    assert.equal(JSON.parse(blocked.stderr).code, "UNMANAGED_STRICT");
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }

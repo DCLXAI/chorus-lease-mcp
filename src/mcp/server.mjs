@@ -5,7 +5,7 @@ import { createInterface } from "node:readline";
 
 const SERVER_INFO = {
   name: "chorus-lease-mcp",
-  version: "0.2.0",
+  version: "0.2.1",
 };
 
 const SUPPORTED_PROTOCOL_VERSION = "2025-03-26";

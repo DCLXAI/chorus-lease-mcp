@@ -1,4 +1,4 @@
-# `chorus-lease-mcp` (v0.2.0)
+# `chorus-lease-mcp` (v0.2.1)
 
 [![CI](https://github.com/DCLXAI/chorus-lease-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/DCLXAI/chorus-lease-mcp/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
@@ -106,10 +106,10 @@ node bin/chorus-cli.mjs register "module:auth=1@cost=2@paths=src/auth/**" "modul
 node bin/chorus-cli.mjs dashboard --port 4173
 ```
 
-You can also run the MCP server directly from GitHub via `npx`:
+You can run the MCP server directly via `npx`:
 
 ```bash
-npx -y github:DCLXAI/chorus-lease-mcp --state .chorus/state.json
+npx -y chorus-lease-mcp --state .chorus/state.json
 ```
 
 ### 3. Configure with Claude Code (`examples/claude-code-settings.json`)
@@ -119,7 +119,7 @@ npx -y github:DCLXAI/chorus-lease-mcp --state .chorus/state.json
   "mcpServers": {
     "chorus-lease": {
       "command": "npx",
-      "args": ["-y", "github:DCLXAI/chorus-lease-mcp", "--state", ".chorus/state.json"]
+      "args": ["-y", "chorus-lease-mcp", "--state", ".chorus/state.json"]
     }
   },
   "hooks": {
@@ -129,7 +129,7 @@ npx -y github:DCLXAI/chorus-lease-mcp --state .chorus/state.json
         "hooks": [
           {
             "type": "command",
-            "command": "npx -y --package=github:DCLXAI/chorus-lease-mcp chorus-hook --state .chorus/state.json --auto-commit"
+            "command": "npx -y --package=chorus-lease-mcp chorus-hook --state .chorus/state.json --auto-commit"
           }
         ]
       }
@@ -143,7 +143,7 @@ npx -y github:DCLXAI/chorus-lease-mcp --state .chorus/state.json
 ```toml
 [mcp_servers.chorus_lease]
 command = "npx"
-args = ["-y", "github:DCLXAI/chorus-lease-mcp", "--state", ".chorus/state.json"]
+args = ["-y", "chorus-lease-mcp", "--state", ".chorus/state.json"]
 ```
 
 Pass `--require-tokens` (or `CHORUS_REQUIRE_TOKENS=1`) to both `chorus-lease-mcp` and `chorus-hook` to enforce valid, non-stale HMAC-SHA256 `leaseToken` proofs on every holder mutation.

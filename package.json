@@ -1,6 +1,6 @@
 {
   "name": "chorus-lease-mcp",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Option-Set Capability Lease MCP server & PreToolUse hook for conflict-free parallel AI agents — mathematically guarantees zero deadlocks across all future strategy choices.",
   "type": "module",
   "license": "MIT",

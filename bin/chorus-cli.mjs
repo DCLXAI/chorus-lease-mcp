@@ -52,7 +52,7 @@ if (cmd === "config") {
       mcpServers: {
         "chorus-lease": {
           command: "npx",
-          args: ["-y", "github:DCLXAI/chorus-lease-mcp", "--state", ".chorus/state.json"],
+          args: ["-y", "chorus-lease-mcp", "--state", ".chorus/state.json"],
         },
       },
       hooks: {
@@ -62,7 +62,7 @@ if (cmd === "config") {
             hooks: [
               {
                 type: "command",
-                command: "npx -y --package=github:DCLXAI/chorus-lease-mcp chorus-hook --state .chorus/state.json --auto-commit",
+                command: "npx -y --package=chorus-lease-mcp chorus-hook --state .chorus/state.json --auto-commit",
               },
             ],
           },
@@ -73,14 +73,14 @@ if (cmd === "config") {
     console.log(
       "[mcp_servers.chorus_lease]\n" +
       "command = \"npx\"\n" +
-      "args = [\"-y\", \"github:DCLXAI/chorus-lease-mcp\", \"--state\", \".chorus/state.json\"]\n"
+      "args = [\"-y\", \"chorus-lease-mcp\", \"--state\", \".chorus/state.json\"]\n"
     );
   } else {
     console.log(JSON.stringify({
       mcpServers: {
         "chorus-lease": {
           command: "npx",
-          args: ["-y", "github:DCLXAI/chorus-lease-mcp", "--state", ".chorus/state.json"],
+          args: ["-y", "chorus-lease-mcp", "--state", ".chorus/state.json"],
         },
       },
     }, null, 2));
@@ -171,7 +171,7 @@ switch (cmd) {
   }
   default: {
     console.log(
-      "CHORUS CLI v0.2.0 — Option-Set Capability Lease Operator Tool\n\n" +
+      "CHORUS CLI v0.2.1 — Option-Set Capability Lease Operator Tool\n\n" +
       "Commands:\n" +
       "  chorus-cli init [--state <path>]                                   Initialize .chorus state & HMAC key\n" +
       "  chorus-cli register <id>[=<cap>][@cost=<n>][@paths=<g1,g2>] ...    Register managed resources/glob bundles\n" +
