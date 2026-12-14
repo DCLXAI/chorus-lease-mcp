@@ -1,0 +1,21 @@
+{
+  "mcpServers": {
+    "chorus-lease": {
+      "command": "npx",
+      "args": ["-y", "chorus-lease-mcp", "--state", ".chorus/state.json"]
+    }
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "npx -y chorus-hook --state .chorus/state.json --auto-commit"
+          }
+        ]
+      }
+    ]
+  }
+}

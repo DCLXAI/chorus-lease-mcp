@@ -1,0 +1,3 @@
+[mcp_servers.chorus_lease]
+command = "npx"
+args = ["-y", "chorus-lease-mcp", "--state", ".chorus/state.json"]
