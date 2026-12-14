@@ -7,7 +7,7 @@
   "author": "DCLXAI",
   "repository": {
     "type": "git",
-    "url": "https://github.com/DCLXAI/chorus-lease-mcp.git"
+    "url": "git+https://github.com/DCLXAI/chorus-lease-mcp.git"
   },
   "homepage": "https://github.com/DCLXAI/chorus-lease-mcp#readme",
   "bugs": {
@@ -29,9 +29,9 @@
     "bipartite-matching"
   ],
   "bin": {
-    "chorus-lease-mcp": "./bin/chorus-lease-mcp.mjs",
-    "chorus-hook": "./bin/chorus-hook.mjs",
-    "chorus-cli": "./bin/chorus-cli.mjs"
+    "chorus-lease-mcp": "bin/chorus-lease-mcp.mjs",
+    "chorus-hook": "bin/chorus-hook.mjs",
+    "chorus-cli": "bin/chorus-cli.mjs"
   },
   "exports": {
     ".": "./src/index.mjs",
